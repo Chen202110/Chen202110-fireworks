@@ -1,0 +1,840 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>烟花秀 🎆</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+  canvas { display: block; cursor: crosshair; }
+  /* 电影感暗角 */
+  body::after {
+    content: ''; position: fixed; inset: 0; pointer-events: none; z-index: 2;
+    background: radial-gradient(ellipse at center, transparent 52%, rgba(0,0,0,.48) 100%);
+  }
+  #tip {
+    position: fixed; bottom: 74px; left: 50%; transform: translateX(-50%);
+    color: rgba(255,255,255,.6); font: 14px/1.5 "Microsoft YaHei", sans-serif;
+    pointer-events: none; user-select: none; letter-spacing: 2px;
+    animation: fade 3s ease 6s forwards;
+  }
+  @keyframes fade { to { opacity: 0; } }
+  #panel {
+    position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+    display: flex; gap: 8px; align-items: center; white-space: nowrap;
+    background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.14);
+    padding: 8px 12px; border-radius: 999px; backdrop-filter: blur(6px);
+    font: 13px/1 "Microsoft YaHei", sans-serif; color: rgba(255,255,255,.75);
+  }
+  #panel input {
+    width: 120px; background: rgba(0,0,0,.35); color: #fff;
+    border: 1px solid rgba(255,255,255,.18); border-radius: 999px;
+    padding: 6px 12px; outline: none; font: inherit;
+  }
+  #panel button {
+    background: rgba(255,255,255,.12); color: #fff; border: none;
+    border-radius: 999px; padding: 6px 14px; cursor: pointer; font: inherit;
+  }
+  #panel button:hover { background: rgba(255,255,255,.24); }
+  #panel select {
+    background: rgba(0,0,0,.45); color: #fff; border: 1px solid rgba(255,255,255,.18);
+    border-radius: 999px; padding: 6px 10px; outline: none; font: inherit; cursor: pointer;
+  }
+  #panel select option { background: #0b1020; }
+  #panel, #tip { transition: opacity .5s ease; }
+  body.idle #panel { opacity: 0; pointer-events: none; }
+  body.idle #tip { opacity: 0 !important; }
+  body.idle canvas { cursor: none; }
+  @media (max-width: 600px) {
+    #panel { padding: 6px 8px; gap: 5px; }
+    #panel input { width: 84px; }
+    #panel button, #panel select { padding: 6px 8px; font-size: 12px; }
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="tip">点击屏幕任意位置放烟花 🎆</div>
+<div id="panel">
+  <input id="wish" maxlength="8" value="2026" placeholder="输入祝福文字">
+  <button id="sendWish">发射祝福</button>
+  <select id="scene" title="切换场景">
+    <option value="city">城市夜景</option>
+    <option value="sea">海边灯塔</option>
+    <option value="mountain">雪山湖面</option>
+  </select>
+  <button id="toggleShow">暂停表演</button>
+</div>
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const rand = (a, b) => a + Math.random() * (b - a);
+let W, H, horizonY;
+let sceneType = 'city';
+let terrain = [];
+let lighthouse = null;
+
+const SCENES = {
+  city:     { horizon: 0.78, fade: 'rgba(2, 3, 14, 0.18)',  waterTop: 'rgba(6, 12, 32, 0.55)',  waterBottom: 'rgba(1, 2, 8, 0.78)',  minClear: 120 },
+  sea:      { horizon: 0.74, fade: 'rgba(1, 9, 16, 0.18)',  waterTop: 'rgba(4, 18, 30, 0.55)',  waterBottom: 'rgba(1, 4, 10, 0.80)',  minClear: 115 },
+  mountain: { horizon: 0.70, fade: 'rgba(4, 3, 16, 0.18)',  waterTop: 'rgba(10, 10, 32, 0.55)', waterBottom: 'rgba(2, 2, 10, 0.80)',  minClear: 150 }
+};
+
+function resize() {
+  W = canvas.width = innerWidth;
+  H = canvas.height = innerHeight;
+  horizonY = H * SCENES[sceneType].horizon;
+  buildTerrain();
+}
+
+function buildTerrain() {
+  terrain = [];
+  lighthouse = null;
+  if (sceneType === 'city') {
+    let x = 0;
+    while (x < W) {
+      const w = rand(26, 72);
+      const h = Math.random() < 0.14 ? rand(48, 105) : rand(12, 46);
+      const windows = [];
+      for (let wy = 6; wy < h - 4; wy += 8) {
+        for (let wx = 5; wx < w - 4; wx += 8) {
+          if (Math.random() < 0.12) windows.push({ x: wx, y: wy });
+        }
+      }
+      terrain.push({ kind: 'building', x: x, w: w, h: h, windows: windows });
+      x += w + rand(2, 8);
+    }
+  } else if (sceneType === 'sea') {
+    // 礁石海岸 + 灯塔
+    let x = 0;
+    while (x < W) {
+      const w = rand(50, 130);
+      const h = rand(4, 18);
+      terrain.push({ kind: 'rock', x: x, w: w, h: h });
+      x += w * 0.7;
+    }
+    const lx = W * 0.16;
+    const lh = Math.min(105, H * 0.14);
+    lighthouse = { x: lx, baseH: 16, h: lh, lampY: horizonY - 16 - lh };
+  } else if (sceneType === 'mountain') {
+    // 远山与近山两层剪影
+    for (let layer = 0; layer < 2; layer++) {
+      const maxH = layer === 0 ? H * 0.18 : H * 0.12;
+      const step = layer === 0 ? 90 : 70;
+      let x = -40;
+      let px = x, py = 0;
+      while (x < W + 80) {
+        const nx = x + rand(step * 0.6, step * 1.4);
+        const nh = rand(maxH * 0.35, maxH);
+        terrain.push({ kind: 'peak', layer: layer, x1: px, x2: nx, h1: py, h2: nh });
+        px = nx; py = nh; x = nx;
+      }
+    }
+  }
+}
+resize();
+addEventListener('resize', resize);
+
+// 把文字采样为粒子速度点，让烟花炸开时拼出文字
+function sampleText(text) {
+  const off = document.createElement('canvas');
+  const octx = off.getContext('2d');
+  const fontSize = 120;
+  const font = 'bold ' + fontSize + 'px "Microsoft YaHei", "PingFang SC", sans-serif';
+  octx.font = font;
+  off.width = Math.min(900, Math.ceil(octx.measureText(text).width) + 40);
+  off.height = fontSize + 40;
+  octx.font = font;
+  octx.textAlign = 'center';
+  octx.textBaseline = 'middle';
+  octx.fillStyle = '#fff';
+  octx.fillText(text, off.width / 2, off.height / 2);
+  const data = octx.getImageData(0, 0, off.width, off.height).data;
+  const pts = [];
+  for (let y = 0; y < off.height; y += 5) {
+    for (let x = 0; x < off.width; x += 5) {
+      if (data[(y * off.width + x) * 4 + 3] > 128) {
+        pts.push({ dx: (x - off.width / 2) / 26, dy: (y - off.height / 2) / 26 });
+      }
+    }
+  }
+  // 限制粒子数量，避免长文字卡顿
+  const max = 320;
+  if (pts.length > max) {
+    for (let i = pts.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const tmp = pts[i]; pts[i] = pts[j]; pts[j] = tmp;
+    }
+    return pts.slice(0, max);
+  }
+  return pts;
+}
+
+const rockets = [];    // 上升的烟花弹
+const particles = [];  // 爆炸后的粒子
+const booms = [];      // 爆炸光晕
+const stars = [];      // 背景星星
+for (let i = 0; i < 120; i++) {
+  stars.push({ x: Math.random(), y: Math.random() * 0.7, r: Math.random() * 1.2 + 0.3, tw: Math.random() * Math.PI * 2 });
+}
+
+// 闪烁(strobe)出现概率加倍
+// 闪烁(strobe)与彩虹(rainbow)出现概率加倍
+const TYPES = ['sphere', 'ring', 'willow', 'star', 'heart', 'flower', 'spiral', 'saturn', 'cross', 'smile', 'strobe', 'strobe', 'fountain', 'butterfly', 'rainbow', 'nesting', 'nesting'];
+
+class Rocket {
+  constructor(tx, ty, opts) {
+    opts = opts || {};
+    this.x = opts.x !== undefined ? opts.x : tx + rand(-30, 30);
+    this.y = opts.y !== undefined ? opts.y : H + 10;
+    this.tx = tx; this.ty = ty;
+    if (opts.vx !== undefined) {
+      this.vx = opts.vx;
+      this.vy = opts.vy;
+    } else {
+      const angle = Math.atan2(ty - this.y, tx - this.x);
+      const speed = opts.speed || rand(10, 13);
+      this.vx = Math.cos(angle) * speed;
+      this.vy = Math.sin(angle) * speed;
+    }
+    this.gravity = opts.gravity !== undefined ? opts.gravity : 0.12;
+    this.isSub = !!opts.isSub;       // 套娃弹分裂出的小火球
+    this.life = opts.life || 0;      // 子火球剩余存活帧数
+    this.gen = opts.gen || 0;        // 套娃层数
+    this.hue = opts.hue !== undefined ? opts.hue : rand(0, 360);
+    this.type = opts.type || null;
+    this.text = opts.text || null;
+    this.trail = [{ x: this.x, y: this.y }]; // 初始化为起始位置,避免首帧为空
+  }
+  update() {
+    // 主火箭上升时尾部洒落金色小火星
+    if (!this.isSub && particles.length < 1600) {
+      const px = this.x - this.vx * 0.4 + rand(-1.5, 1.5);
+      const py = this.y - this.vy * 0.4 + rand(-1.5, 1.5);
+      particles.push(new Particle(px, py, rand(38, 52), 'rocketSpark', { vx: this.vx, vy: this.vy }));
+    }
+    this.trail.push({ x: this.x, y: this.y });
+    if (this.trail.length > (this.isSub ? 5 : 6)) this.trail.shift();
+    this.x += this.vx;
+    this.y += this.vy;
+    this.vy += this.gravity;
+    if (this.isSub) {
+      this.life--;
+      return this.life <= 0;
+    }
+    return this.y <= this.ty || this.vy >= -1; // 到达目标高度则爆炸
+  }
+  draw() {
+    ctx.strokeStyle = 'hsl(' + this.hue + ', 100%, 75%)';
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    const t = this.trail;
+    ctx.moveTo(t[0].x, t[0].y);
+    for (let i = 1; i < t.length; i++) ctx.lineTo(t[i].x, t[i].y);
+    ctx.lineTo(this.x, this.y);
+    ctx.stroke();
+  }
+}
+
+class Particle {
+  constructor(x, y, hue, type, vel) {
+    this.x = x; this.y = y;
+    this.hue = hue + rand(-20, 20);
+    this.alpha = 1;
+    this.friction = 0.985;
+    this.gravity = 0.05;
+    this.decay = rand(0.008, 0.014);
+    this.size = rand(2, 3.5);
+    this.type = type;
+    this.trail = type === 'willow' ? [] : null;
+
+    if (type === 'rocketSpark') {
+      // 火箭升空尾迹火花：滞后于火箭并快速熄灭
+      this.hue = hue + rand(-8, 8);
+      this.vx = rand(-0.4, 0.4) - vel.vx * 0.12;
+      this.vy = rand(0.3, 1.2) - vel.vy * 0.12;
+      this.gravity = 0.04;
+      this.friction = 0.95;
+      this.decay = rand(0.035, 0.07);
+      this.size = rand(0.7, 1.3);
+    } else if (type === 'ember') {
+      // 垂柳/闪烁烟花凋落时迸出的白色小火星
+      this.hue = rand(40, 55);
+      this.vx = rand(-1.2, 1.2);
+      this.vy = rand(-1.5, 0.8);
+      this.gravity = 0.035;
+      this.friction = 0.96;
+      this.decay = rand(0.03, 0.06);
+      this.size = rand(0.8, 1.4);
+    } else if (type === 'text') {
+      // 文字粒子：低重力、慢消散，先保持字形再缓缓坠落
+      this.vx = vel.dx + rand(-0.12, 0.12);
+      this.vy = vel.dy + rand(-0.12, 0.12);
+      this.gravity = 0.018;
+      this.friction = 0.975;
+      this.decay = rand(0.0035, 0.006);
+      this.size = rand(1.8, 2.8);
+      this.hue = hue + vel.dx * 14 + rand(-8, 8);
+    } else if (type === 'ring') {
+      const angle = rand(0, Math.PI * 2);
+      const speed = rand(3, 4) * (Math.random() < 0.5 ? 1 : 2.2);
+      this.vx = Math.cos(angle) * speed;
+      this.vy = Math.sin(angle) * speed;
+    } else if (type === 'flower') {
+      // 玫瑰线五瓣花朵
+      const t = rand(0, Math.PI);
+      const r = Math.cos(5 * t) * 6;
+      this.vx = r * Math.cos(t);
+      this.vy = r * Math.sin(t);
+    } else if (type === 'spiral') {
+      // 三臂螺旋
+      const arm = Math.floor(rand(0, 3));
+      const t = Math.random();
+      const ang = arm * (Math.PI * 2 / 3) + t * 2.8;
+      const sp = 1 + t * 5.5;
+      this.vx = Math.cos(ang) * sp;
+      this.vy = Math.sin(ang) * sp;
+    } else if (type === 'saturn') {
+      // 球体+倾斜光环
+      if (Math.random() < 0.55) {
+        const a = rand(0, Math.PI * 2);
+        const sp = Math.pow(Math.random(), 0.5) * 3.2;
+        this.vx = Math.cos(a) * sp;
+        this.vy = Math.sin(a) * sp;
+      } else {
+        const t = rand(0, Math.PI * 2);
+        const px = Math.cos(t) * 7, py = Math.sin(t) * 2.2;
+        const rot = -0.35, c = Math.cos(rot), s = Math.sin(rot);
+        this.vx = px * c - py * s;
+        this.vy = px * s + py * c;
+        this.hue += 40;
+      }
+    } else if (type === 'cross') {
+      // 十字形
+      const dir = Math.floor(rand(0, 4)) * Math.PI / 2;
+      const sp = rand(0.5, 6.5);
+      this.vx = Math.cos(dir) * sp;
+      this.vy = Math.sin(dir) * sp;
+    } else if (type === 'smile') {
+      // 笑脸:轮廓+眼睛+嘴巴
+      const part = Math.random();
+      if (part < 0.5) {
+        const a = rand(0, Math.PI * 2);
+        this.vx = Math.cos(a) * 6;
+        this.vy = Math.sin(a) * 6;
+      } else if (part < 0.65) {
+        const a = rand(0, Math.PI * 2), R = rand(0, 0.9);
+        this.vx = -2.2 + Math.cos(a) * R;
+        this.vy = -2 + Math.sin(a) * R;
+      } else if (part < 0.8) {
+        const a = rand(0, Math.PI * 2), R = rand(0, 0.9);
+        this.vx = 2.2 + Math.cos(a) * R;
+        this.vy = -2 + Math.sin(a) * R;
+      } else {
+        const a = rand(Math.PI * 0.2, Math.PI * 0.8);
+        this.vx = Math.cos(a) * 4.2;
+        this.vy = Math.sin(a) * 4.2 + 0.6;
+      }
+      this.gravity = 0.02; // 减缓下坠,保持表情
+    } else if (type === 'strobe') {
+      // 闪烁球形:粒子更大、存活更久
+      this.strobe = true;
+      this.phase = rand(0, Math.PI * 2);
+      this.size = rand(2.5, 3.8);
+      const a = rand(0, Math.PI * 2);
+      const sp = Math.pow(Math.random(), 0.5) * rand(4, 7);
+      this.vx = Math.cos(a) * sp;
+      this.vy = Math.sin(a) * sp;
+      this.decay = rand(0.004, 0.008);
+    } else if (type === 'fountain') {
+      // 喷泉:向上喷发再如雨落下
+      this.vx = rand(-1.8, 1.8);
+      this.vy = -rand(5, 11);
+      this.gravity = 0.12;
+      this.decay = rand(0.006, 0.012);
+      this.hue += rand(-30, 30);
+    } else if (type === 'butterfly') {
+      // 蝴蝶曲线
+      const t = rand(0, Math.PI * 2);
+      const r = Math.exp(Math.cos(t)) - 2 * Math.cos(4 * t) - Math.pow(Math.sin(t / 12), 5);
+      this.vx = Math.sin(t) * r * 1.6;
+      this.vy = -Math.cos(t) * r * 1.6;
+      this.gravity = 0.02;
+    } else if (type === 'heart') {
+      const t = rand(0, Math.PI * 2);
+      const s = 0.22;
+      this.vx = 16 * Math.pow(Math.sin(t), 3) * s;
+      this.vy = -(13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t)) * s;
+    } else if (type === 'star') {
+      const angle = rand(0, Math.PI * 2);
+      const armAngle = Math.round(angle / (Math.PI * 2 / 5)) * (Math.PI * 2 / 5);
+      const speed = rand(1, 7);
+      this.vx = Math.cos(armAngle) * speed;
+      this.vy = Math.sin(armAngle) * speed;
+    } else { // sphere / willow
+      const angle = rand(0, Math.PI * 2);
+      const speed = Math.pow(Math.random(), 0.5) * rand(4, 8);
+      this.vx = Math.cos(angle) * speed;
+      this.vy = Math.sin(angle) * speed;
+      if (type === 'willow') {
+        this.hue = 45; // 金黄色垂柳
+        this.gravity = 0.08;
+        this.decay = rand(0.004, 0.007);
+        this.friction = 0.99;
+      }
+    }
+  }
+  update() {
+    if (this.trail) {
+      this.trail.push({ x: this.x, y: this.y });
+      if (this.trail.length > 12) this.trail.shift();
+    }
+    this.vx *= this.friction;
+    this.vy *= this.friction;
+    this.vy += this.gravity;
+    this.x += this.vx;
+    this.y += this.vy;
+    this.alpha -= this.decay;
+    // 垂柳与闪烁烟花在凋落阶段随机迸出余烬火星（限制总粒子数，降低产生频率）
+    if ((this.type === 'willow' || this.type === 'strobe') && this.alpha < 0.4 && this.alpha > 0 && particles.length < 1400) {
+      if (Math.random() < (this.type === 'willow' ? 0.007 : 0.003)) {
+        particles.push(new Particle(this.x, this.y, 45, 'ember'));
+      }
+    }
+    return this.alpha <= 0;
+  }
+  draw() {
+    let a = Math.max(this.alpha, 0);
+    if (this.strobe) a *= (Math.sin(time * 8 + this.phase) > -0.2) ? 1 : 0.15;  // 闪烁
+    // 外层光晕(大半径低透明度)
+    ctx.globalAlpha = a * 0.25;
+    ctx.fillStyle = 'hsl(' + this.hue + ', 100%, 60%)';
+    ctx.beginPath();
+    ctx.arc(this.x, this.y, this.size * 3, 0, Math.PI * 2);
+    ctx.fill();
+    // 内层亮核
+    ctx.globalAlpha = a;
+    ctx.fillStyle = 'hsl(' + this.hue + ', 100%, ' + (65 + a * 25) + '%)';
+    ctx.beginPath();
+    ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+// 爆炸瞬间的光晕圈
+class Boom {
+  constructor(x, y, hue) {
+    this.x = x; this.y = y; this.hue = hue;
+    this.r = 5; this.alpha = 0.9;
+  }
+  update() {
+    this.r += 6;
+    this.alpha -= 0.05;
+    return this.alpha <= 0;
+  }
+  draw() {
+    ctx.globalAlpha = Math.max(this.alpha, 0);
+    ctx.strokeStyle = 'hsl(' + this.hue + ', 100%, 80%)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(this.x, this.y, this.r, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+}
+
+function explode(x, y, hue, forceType, text, gen) {
+  const type = forceType || TYPES[Math.floor(Math.random() * TYPES.length)];
+  if (type === 'nesting') {
+    // 多层套娃弹：分裂出 6 个小火球飞散后再二次/三次绽放
+    const layer = gen || 1;
+    const childCount = layer === 1 ? 6 : 4;
+    const childTypes = layer === 1
+      ? ['heart', 'ring', 'star', 'flower', 'willow', 'sphere']
+      : ['ring', 'strobe', 'sphere', 'heart'];
+    for (let i = 0; i < childCount; i++) {
+      const ang = (i / childCount) * Math.PI * 2 + rand(-0.2, 0.2);
+      const sp = layer === 1 ? rand(3.2, 4.8) : rand(1.8, 3.0);
+      // 第一层的第一颗子火球有近半概率再分裂一层，形成三层套娃
+      const nextType = (layer === 1 && i === 0 && Math.random() < 0.45) ? 'nesting' : childTypes[i % childTypes.length];
+      rockets.push(new Rocket(x, y, {
+        x: x, y: y,
+        vx: Math.cos(ang) * sp,
+        vy: Math.sin(ang) * sp,
+        gravity: 0.055,
+        life: layer === 1 ? rand(38, 48) : rand(24, 32),
+        hue: (hue + i * 55) % 360,
+        type: nextType,
+        isSub: true,
+        gen: layer + 1
+      }));
+    }
+    booms.push(new Boom(x, y, hue));
+    return;
+  }
+  if (type === 'text') {
+    const pts = sampleText(text || '2026');
+    for (let i = 0; i < pts.length; i++) {
+      particles.push(new Particle(x, y, hue, 'text', pts[i]));
+    }
+    booms.push(new Boom(x, y, hue));
+    return;
+  }
+  const counts = { ring: 90, heart: 120, smile: 170, saturn: 180, flower: 160, spiral: 150, butterfly: 150, fountain: 140, cross: 110, strobe: 150, rainbow: 170 };
+  const count = counts[type] || 160;
+  // 多色调色板:部分烟花一次绽放多种颜色
+  const palettes = { heart: [hue, hue + 45, hue - 45], star: [52, hue], ring: [hue, hue + 60], smile: [60, 30] };
+  for (let i = 0; i < count; i++) {
+    let h = hue;
+    if (type === 'rainbow') {
+      h = hue + (i / count) * 360;              // 全色谱彩虹
+    } else if (palettes[type]) {
+      h = palettes[type][i % palettes[type].length] + rand(-12, 12);  // 双/三色调
+    }
+    particles.push(new Particle(x, y, h, type));
+  }
+  booms.push(new Boom(x, y, hue));
+}
+
+function launch(tx, ty) {
+  rockets.push(new Rocket(tx, ty));
+}
+
+function getWishText() {
+  const v = document.getElementById('wish').value.trim();
+  return v || '2026';
+}
+
+function launchWish(x, y, text) {
+  rockets.push(new Rocket(x, y, { type: 'text', text: text, hue: rand(38, 52), speed: 8.5 }));
+}
+
+// 点击/触摸放烟花:点击处立即爆炸 + 同时发射一枚烟花弹
+function onTap(x, y) {
+  // 点击湖面时，目标点抬升到场景剪影上方，避免水下爆炸被湖面遮住
+  const ty = Math.min(y, horizonY - SCENES[sceneType].minClear);
+  explode(x, ty, rand(0, 360));
+  launch(x, ty);
+}
+canvas.addEventListener('pointerdown', function(e) { onTap(e.clientX, e.clientY); });
+canvas.addEventListener('mousedown', function(e) { if (!window.PointerEvent) onTap(e.clientX, e.clientY); });
+canvas.addEventListener('touchstart', function(e) {
+  e.preventDefault();
+  for (let i = 0; i < e.changedTouches.length; i++) {
+    onTap(e.changedTouches[i].clientX, e.changedTouches[i].clientY);
+  }
+}, { passive: false });
+
+document.getElementById('sendWish').addEventListener('click', function() {
+  launchWish(rand(W * 0.3, W * 0.7), rand(H * 0.2, H * 0.42), getWishText());
+});
+document.getElementById('toggleShow').addEventListener('click', function() {
+  show.running = !show.running;
+  this.textContent = show.running ? '暂停表演' : '继续表演';
+});
+document.getElementById('wish').addEventListener('keydown', function(e) {
+  if (e.key === 'Enter') document.getElementById('sendWish').click();
+});
+document.getElementById('scene').addEventListener('change', function() {
+  sceneType = this.value;
+  resize();
+});
+
+// 三幕自动表演导演：第一幕铺垫 -> 第二幕高潮 -> 终章留白 -> 单发文字烟花
+const show = {
+  running: true,
+  start: performance.now(),
+  finaleLaunched: false,
+  nestLaunched: false,
+  ACT1_END: 9000,
+  ACT2_END: 21000,
+  FINALE_AT: 23500,
+  LOOP: 29500
+};
+
+function director() {
+  if (!show.running || document.hidden) return;
+  const t = (performance.now() - show.start) % show.LOOP;
+  if (t < show.ACT1_END) {
+    // 第一幕：稀疏的金色垂柳与彩球
+    if (Math.random() < 0.016) {
+      const x = rand(W * 0.2, W * 0.8), y = rand(H * 0.18, H * 0.48);
+      rockets.push(new Rocket(x, y, { type: Math.random() < 0.6 ? 'willow' : 'sphere' }));
+    }
+  } else if (t < show.ACT2_END) {
+    // 第二幕开场先来一发多层套娃弹
+    if (t >= 10200 && !show.nestLaunched) {
+      show.nestLaunched = true;
+      rockets.push(new Rocket(W * 0.5, H * 0.3, { type: 'nesting', hue: rand(0, 360) }));
+    }
+    // 第二幕：密集连发与三弹齐放
+    if (Math.random() < 0.045) {
+      const volley = Math.random() < 0.18 ? 3 : 1;
+      for (let i = 0; i < volley; i++) {
+        setTimeout(function() {
+          launch(rand(W * 0.12, W * 0.88), rand(H * 0.12, H * 0.5));
+        }, i * 180);
+      }
+    }
+  } else if (t >= show.FINALE_AT) {
+    // 终章：先留白 2.5 秒让余烬散尽，再升起唯一一束祝福烟花
+    if (!show.finaleLaunched) {
+      show.finaleLaunched = true;
+      launchWish(W * 0.5, H * 0.12, getWishText());
+    }
+  } else {
+    show.finaleLaunched = false;
+    show.nestLaunched = false;
+  }
+}
+
+// 湖面与倒影
+function drawWater() {
+  ctx.globalAlpha = 1;
+  const sc = SCENES[sceneType];
+  const grad = ctx.createLinearGradient(0, horizonY, 0, H);
+  grad.addColorStop(0, sc.waterTop);
+  grad.addColorStop(1, sc.waterBottom);
+  ctx.fillStyle = grad;
+  // 多留 10px 边距，防止震屏时露出边缘
+  ctx.fillRect(-10, horizonY, W + 20, H - horizonY + 20);
+
+  ctx.strokeStyle = 'rgba(120, 160, 255, 0.12)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(0, horizonY + 0.5);
+  ctx.lineTo(W, horizonY + 0.5);
+  ctx.stroke();
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, horizonY, W, H - horizonY);
+  ctx.clip();
+
+  function reflect(x, y, hue, size, alpha) {
+    if (y >= horizonY) return;
+    const depth = horizonY - y;
+    const ry = horizonY + depth * 0.85;
+    if (ry > H) return;
+    const rx = x + Math.sin(depth * 0.06 + time * 2.5) * (1.5 + depth * 0.015);
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = 'hsl(' + hue + ', 100%, 65%)';
+    ctx.fillRect(rx, ry, size, size * 1.6);
+  }
+
+  let i;
+  for (i = 0; i < rockets.length; i++) {
+    reflect(rockets[i].x, rockets[i].y, rockets[i].hue, 2, 0.25);
+  }
+  for (i = 0; i < booms.length; i++) {
+    const b = booms[i];
+    if (b.y < horizonY) {
+      const depth = horizonY - b.y;
+      const ry = horizonY + depth * 0.85;
+      if (ry <= H) {
+        ctx.globalAlpha = Math.max(b.alpha, 0) * 0.15;
+        ctx.strokeStyle = 'hsl(' + b.hue + ', 100%, 70%)';
+        ctx.beginPath();
+        ctx.ellipse(b.x, ry, b.r, b.r * 0.35, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
+  }
+  for (i = 0; i < particles.length; i++) {
+    const p = particles[i];
+    // 微弱粒子和余烬不画水面倒影，减少每帧计算量
+    if (p.alpha < 0.3 || p.type === 'ember') continue;
+    reflect(p.x, p.y, p.hue, p.size * 0.8, p.alpha * 0.26);
+  }
+  ctx.restore();
+}
+
+// 把所有垂柳金丝拖尾合并到一个路径里，每帧只需一次 stroke 调用
+function drawWillowTrails() {
+  ctx.globalAlpha = 1;
+  ctx.strokeStyle = 'rgba(255, 230, 150, 0.32)';
+  ctx.lineWidth = 1;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  let hasTrail = false;
+  for (let i = 0; i < particles.length; i++) {
+    const p = particles[i];
+    if (!p.trail || p.trail.length < 3 || p.alpha <= 0.05) continue;
+    hasTrail = true;
+    const t = p.trail;
+    ctx.moveTo(t[0].x, t[0].y);
+    for (let j = 1; j < t.length; j++) ctx.lineTo(t[j].x, t[j].y);
+    ctx.lineTo(p.x, p.y);
+  }
+  if (hasTrail) ctx.stroke();
+}
+
+function drawTerrain() {
+  ctx.globalAlpha = 1;
+  if (sceneType === 'city') {
+    for (let i = 0; i < terrain.length; i++) {
+      const b = terrain[i];
+      ctx.fillStyle = '#03050d';
+      ctx.fillRect(b.x, horizonY - b.h, b.w, b.h + 8);
+      ctx.fillStyle = 'rgba(255, 214, 140, 0.35)';
+      for (let j = 0; j < b.windows.length; j++) {
+        const win = b.windows[j];
+        ctx.fillRect(b.x + win.x, horizonY - b.h + win.y, 2, 3);
+      }
+    }
+  } else if (sceneType === 'sea') {
+    // 灯塔旋转光束（只画在天空部分）
+    if (lighthouse) {
+      const ang = time * 0.45;
+      const len = W * 0.42;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, W, horizonY);
+      ctx.clip();
+      ctx.translate(lighthouse.x, lighthouse.lampY);
+      ctx.rotate(ang);
+      const beam = ctx.createLinearGradient(0, 0, len, 0);
+      beam.addColorStop(0, 'rgba(255, 240, 190, 0.14)');
+      beam.addColorStop(1, 'rgba(255, 240, 190, 0)');
+      ctx.fillStyle = beam;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(len, -len * 0.12);
+      ctx.lineTo(len, len * 0.12);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+      // 灯室暖光
+      ctx.fillStyle = 'rgba(255, 230, 160, 0.9)';
+      ctx.beginPath();
+      ctx.arc(lighthouse.x, lighthouse.lampY, 3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    for (let i = 0; i < terrain.length; i++) {
+      const r = terrain[i];
+      ctx.fillStyle = '#04070d';
+      ctx.fillRect(r.x, horizonY - r.h, r.w, r.h + 8);
+    }
+    if (lighthouse) {
+      const bx = lighthouse.x, by = horizonY - lighthouse.baseH, th = lighthouse.h;
+      ctx.fillStyle = '#05080f';
+      ctx.beginPath();
+      ctx.moveTo(bx - 16, horizonY + 4);
+      ctx.lineTo(bx - 8, by);
+      ctx.lineTo(bx - 5, by - th);
+      ctx.lineTo(bx + 5, by - th);
+      ctx.lineTo(bx + 8, by);
+      ctx.lineTo(bx + 16, horizonY + 4);
+      ctx.closePath();
+      ctx.fill();
+      // 灯塔红白环带暗纹
+      ctx.fillStyle = 'rgba(150, 60, 60, 0.25)';
+      ctx.fillRect(bx - 6.5, by - th * 0.45, 13, th * 0.18);
+      ctx.fillRect(bx - 7.5, by - th * 0.78, 15, th * 0.18);
+    }
+  } else if (sceneType === 'mountain') {
+    for (let layer = 0; layer < 2; layer++) {
+      ctx.fillStyle = layer === 0 ? '#0b0e22' : '#04060f';
+      ctx.beginPath();
+      ctx.moveTo(-20, horizonY + 8);
+      for (let i = 0; i < terrain.length; i++) {
+        const p = terrain[i];
+        if (p.layer === layer) ctx.lineTo(p.x2, horizonY - p.h2);
+      }
+      ctx.lineTo(W + 20, horizonY + 8);
+      ctx.closePath();
+      ctx.fill();
+    }
+    // 高峰雪顶微光
+    ctx.strokeStyle = 'rgba(190, 205, 240, 0.16)';
+    ctx.lineWidth = 1.5;
+    for (let i = 0; i < terrain.length; i++) {
+      const p = terrain[i];
+      if (p.h2 > H * 0.11) {
+        ctx.beginPath();
+        ctx.moveTo(p.x1, horizonY - p.h1);
+        ctx.lineTo(p.x2, horizonY - p.h2);
+        ctx.stroke();
+      }
+    }
+  }
+}
+
+let time = 0;
+let lastFrame = 0;
+function loop(now) {
+  requestAnimationFrame(loop);
+  // 高刷屏（120Hz/144Hz）限制在约 60 帧，避免全速绘制导致卡顿
+  if (now - lastFrame < 16) return;
+  lastFrame = now - ((now - lastFrame) % 16.67);
+  time += 0.05;
+
+  // 拖尾效果:半透明底色覆盖
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = SCENES[sceneType].fade;
+  ctx.fillRect(0, 0, W, H);
+
+  director();
+
+  // 终章留白时星星也随之变暗
+  const inFinale = show.running && ((performance.now() - show.start) % show.LOOP) >= show.ACT2_END;
+  const starScale = inFinale ? 0.35 : 1;
+
+  // 背景星星
+  ctx.fillStyle = '#fff';
+  for (let i = 0; i < stars.length; i++) {
+    const s = stars[i];
+    ctx.globalAlpha = (0.3 + 0.5 * Math.abs(Math.sin(time + s.tw))) * starScale;
+    ctx.beginPath();
+    ctx.arc(s.x * W, s.y * H, s.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  let i;
+  for (i = rockets.length - 1; i >= 0; i--) {
+    rockets[i].draw();
+    if (rockets[i].update()) {
+      explode(rockets[i].x, rockets[i].y, rockets[i].hue, rockets[i].type, rockets[i].text, rockets[i].gen);
+      rockets.splice(i, 1);
+    }
+  }
+  for (i = booms.length - 1; i >= 0; i--) {
+    booms[i].draw();
+    if (booms[i].update()) booms.splice(i, 1);
+  }
+  drawWillowTrails();
+  for (i = particles.length - 1; i >= 0; i--) {
+    particles[i].draw();
+    if (particles[i].update()) particles.splice(i, 1);
+  }
+
+  drawWater();
+  drawTerrain();
+  ctx.globalAlpha = 1;
+}
+
+// 无操作 3.5 秒后自动隐藏控制栏，输入文字时保持显示
+let idleTimer = null;
+function wakeUI() {
+  document.body.classList.remove('idle');
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(function() {
+    const active = document.activeElement;
+    if (active && active !== document.body) { wakeUI(); return; }
+    document.body.classList.add('idle');
+  }, 3500);
+}
+['pointermove', 'pointerdown', 'keydown', 'touchstart'].forEach(function(evt) {
+  window.addEventListener(evt, wakeUI, { passive: true });
+});
+wakeUI();
+
+// 开场先来几发，随后送上一束文字烟花
+for (let i = 0; i < 3; i++) {
+  setTimeout(function() { launch(rand(W * 0.2, W * 0.8), rand(H * 0.2, H * 0.45)); }, i * 400);
+}
+setTimeout(function() { launchWish(W * 0.5, H * 0.12, getWishText()); }, 1100);
+loop(performance.now());
+</script>
+</body>
+</html>
