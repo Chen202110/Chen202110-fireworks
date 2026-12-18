@@ -69,6 +69,7 @@
 const canvas = document.getElementById('c');
 const ctx = canvas.getContext('2d');
 const rand = (a, b) => a + Math.random() * (b - a);
+const ANIM_SPEED = 0.65; // 动画播放速度（1 为原速）
 let W, H, horizonY;
 let sceneType = 'city';
 let terrain = [];
@@ -77,7 +78,7 @@ let lighthouse = null;
 const SCENES = {
   city:     { horizon: 0.78, fade: 'rgba(2, 3, 14, 0.18)',  waterTop: 'rgba(6, 12, 32, 0.55)',  waterBottom: 'rgba(1, 2, 8, 0.78)',  minClear: 120 },
   sea:      { horizon: 0.74, fade: 'rgba(1, 9, 16, 0.18)',  waterTop: 'rgba(4, 18, 30, 0.55)',  waterBottom: 'rgba(1, 4, 10, 0.80)',  minClear: 115 },
-  mountain: { horizon: 0.70, fade: 'rgba(4, 3, 16, 0.18)',  waterTop: 'rgba(10, 10, 32, 0.55)', waterBottom: 'rgba(2, 2, 10, 0.80)',  minClear: 150 }
+  mountain: { horizon: 0.80, fade: 'rgba(4, 3, 16, 0.18)',  waterTop: 'rgba(10, 10, 32, 0.55)', waterBottom: 'rgba(2, 2, 10, 0.80)',  minClear: 120 }
 };
 
 function resize() {
@@ -119,7 +120,7 @@ function buildTerrain() {
   } else if (sceneType === 'mountain') {
     // 远山与近山两层剪影
     for (let layer = 0; layer < 2; layer++) {
-      const maxH = layer === 0 ? H * 0.18 : H * 0.12;
+      const maxH = layer === 0 ? H * 0.12 : H * 0.075;
       const step = layer === 0 ? 90 : 70;
       let x = -40;
       let px = x, py = 0;
@@ -173,6 +174,7 @@ function sampleText(text) {
 const rockets = [];    // 上升的烟花弹
 const particles = [];  // 爆炸后的粒子
 const booms = [];      // 爆炸光晕
+const meteors = [];    // 流星
 const stars = [];      // 背景星星
 for (let i = 0; i < 120; i++) {
   stars.push({ x: Math.random(), y: Math.random() * 0.7, r: Math.random() * 1.2 + 0.3, tw: Math.random() * Math.PI * 2 });
@@ -193,7 +195,10 @@ class Rocket {
       this.vy = opts.vy;
     } else {
       const angle = Math.atan2(ty - this.y, tx - this.x);
-      const speed = opts.speed || rand(10, 13);
+      // 根据目标高度计算最低初速度，避免还没飞到目标点速度就耗尽而提前爆炸
+      const dist = Math.max(this.y - ty, 60);
+      const minSpeed = Math.sqrt(2 * 0.12 * dist) + 1.0;
+      const speed = Math.max(opts.speed || rand(10, 13), minSpeed);
       this.vx = Math.cos(angle) * speed;
       this.vy = Math.sin(angle) * speed;
     }
@@ -206,20 +211,24 @@ class Rocket {
     this.text = opts.text || null;
     this.trail = [{ x: this.x, y: this.y }]; // 初始化为起始位置,避免首帧为空
   }
-  update() {
+  update(dt) {
     // 主火箭上升时尾部洒落金色小火星
     if (!this.isSub && particles.length < 1600) {
       const px = this.x - this.vx * 0.4 + rand(-1.5, 1.5);
       const py = this.y - this.vy * 0.4 + rand(-1.5, 1.5);
       particles.push(new Particle(px, py, rand(38, 52), 'rocketSpark', { vx: this.vx, vy: this.vy }));
     }
-    this.trail.push({ x: this.x, y: this.y });
-    if (this.trail.length > (this.isSub ? 5 : 6)) this.trail.shift();
-    this.x += this.vx;
-    this.y += this.vy;
-    this.vy += this.gravity;
+    this._tt = (this._tt || 0) + dt;
+    if (this._tt >= 1) {
+      this._tt = 0;
+      this.trail.push({ x: this.x, y: this.y });
+      if (this.trail.length > (this.isSub ? 5 : 6)) this.trail.shift();
+    }
+    this.x += this.vx * dt;
+    this.y += this.vy * dt;
+    this.vy += this.gravity * dt;
     if (this.isSub) {
-      this.life--;
+      this.life -= dt;
       return this.life <= 0;
     }
     return this.y <= this.ty || this.vy >= -1; // 到达目标高度则爆炸
@@ -276,6 +285,9 @@ class Particle {
       this.decay = rand(0.0035, 0.006);
       this.size = rand(1.8, 2.8);
       this.hue = hue + vel.dx * 14 + rand(-8, 8);
+    } else if (type === 'nesting') {
+      // 套娃母弹本体不生成普通粒子（在 explode 中分裂）
+      this.vx = 0; this.vy = 0; this.alpha = 0;
     } else if (type === 'ring') {
       const angle = rand(0, Math.PI * 2);
       const speed = rand(3, 4) * (Math.random() < 0.5 ? 1 : 2.2);
@@ -385,17 +397,22 @@ class Particle {
       }
     }
   }
-  update() {
+  update(dt) {
     if (this.trail) {
-      this.trail.push({ x: this.x, y: this.y });
-      if (this.trail.length > 12) this.trail.shift();
+      this._tt = (this._tt || 0) + dt;
+      if (this._tt >= 1) {
+        this._tt = 0;
+        this.trail.push({ x: this.x, y: this.y });
+        if (this.trail.length > 12) this.trail.shift();
+      }
     }
-    this.vx *= this.friction;
-    this.vy *= this.friction;
-    this.vy += this.gravity;
-    this.x += this.vx;
-    this.y += this.vy;
-    this.alpha -= this.decay;
+    const fr = Math.pow(this.friction, dt);
+    this.vx *= fr;
+    this.vy *= fr;
+    this.vy += this.gravity * dt;
+    this.x += this.vx * dt;
+    this.y += this.vy * dt;
+    this.alpha -= this.decay * dt;
     // 垂柳与闪烁烟花在凋落阶段随机迸出余烬火星（限制总粒子数，降低产生频率）
     if ((this.type === 'willow' || this.type === 'strobe') && this.alpha < 0.4 && this.alpha > 0 && particles.length < 1400) {
       if (Math.random() < (this.type === 'willow' ? 0.007 : 0.003)) {
@@ -422,15 +439,68 @@ class Particle {
   }
 }
 
+// 拖着长尾划过夜空的流星
+class Meteor {
+  constructor(x, y, tx, ty, big) {
+    this.x = x; this.y = y;
+    const ang = Math.atan2(ty - y, tx - x);
+    const sp = big ? 13 : rand(9, 12);
+    this.vx = Math.cos(ang) * sp;
+    this.vy = Math.sin(ang) * sp;
+    this.life = big ? 65 : rand(45, 70);
+    this.maxLife = this.life;
+    this.len = big ? 10 : 7;
+    this.big = !!big;
+  }
+  update(dt) {
+    this.x += this.vx * dt;
+    this.y += this.vy * dt;
+    this.life -= dt;
+    return this.life <= 0;
+  }
+  draw() {
+    const fade = Math.min(1, this.life / 18);
+    const tailX = this.x - this.vx * this.len;
+    const tailY = this.y - this.vy * this.len;
+    const g = ctx.createLinearGradient(this.x, this.y, tailX, tailY);
+    g.addColorStop(0, 'rgba(255, 255, 255, ' + (0.9 * fade) + ')');
+    g.addColorStop(0.25, 'rgba(180, 220, 255, ' + (0.45 * fade) + ')');
+    g.addColorStop(1, 'rgba(150, 190, 255, 0)');
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = g;
+    ctx.lineWidth = this.big ? 2.2 : 1.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(this.x, this.y);
+    ctx.lineTo(tailX, tailY);
+    ctx.stroke();
+    ctx.globalAlpha = fade;
+    ctx.fillStyle = '#fff';
+    ctx.beginPath();
+    ctx.arc(this.x, this.y, this.big ? 2.2 : 1.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function spawnMeteor(x, y, tx, ty, big) {
+  if (x === undefined) {
+    x = rand(W * 0.2, W * 0.85);
+    y = rand(H * 0.04, H * 0.22);
+    tx = x - rand(150, 300);
+    ty = y + rand(120, 240);
+  }
+  if (meteors.length < 4) meteors.push(new Meteor(x, y, tx, ty, big));
+}
+
 // 爆炸瞬间的光晕圈
 class Boom {
   constructor(x, y, hue) {
     this.x = x; this.y = y; this.hue = hue;
     this.r = 5; this.alpha = 0.9;
   }
-  update() {
-    this.r += 6;
-    this.alpha -= 0.05;
+  update(dt) {
+    this.r += 6 * dt;
+    this.alpha -= 0.05 * dt;
     return this.alpha <= 0;
   }
   draw() {
@@ -526,7 +596,7 @@ canvas.addEventListener('touchstart', function(e) {
 }, { passive: false });
 
 document.getElementById('sendWish').addEventListener('click', function() {
-  launchWish(rand(W * 0.3, W * 0.7), rand(H * 0.2, H * 0.42), getWishText());
+  launchWish(rand(W * 0.38, W * 0.62), horizonY * 0.48, getWishText());
 });
 document.getElementById('toggleShow').addEventListener('click', function() {
   show.running = !show.running;
@@ -546,6 +616,7 @@ const show = {
   start: performance.now(),
   finaleLaunched: false,
   nestLaunched: false,
+  meteorLaunched: false,
   ACT1_END: 9000,
   ACT2_END: 21000,
   FINALE_AT: 23500,
@@ -556,23 +627,31 @@ function director() {
   if (!show.running || document.hidden) return;
   const t = (performance.now() - show.start) % show.LOOP;
   if (t < show.ACT1_END) {
-    // 第一幕：稀疏的金色垂柳与彩球
-    if (Math.random() < 0.016) {
+    // 第一幕：稀疏的金色垂柳与彩球，偶尔划过流星
+    if (Math.random() < 0.005) {
       const x = rand(W * 0.2, W * 0.8), y = rand(H * 0.18, H * 0.48);
       rockets.push(new Rocket(x, y, { type: Math.random() < 0.6 ? 'willow' : 'sphere' }));
     }
+    if (Math.random() < 0.002) spawnMeteor();
   } else if (t < show.ACT2_END) {
+    // 高潮前 0.7 秒划过一颗明亮的报幕流星
+    if (t >= 8300 && !show.meteorLaunched) {
+      show.meteorLaunched = true;
+      spawnMeteor(W * 0.9, H * 0.06, W * 0.45, H * 0.36, true);
+    }
     // 第二幕开场先来一发多层套娃弹
     if (t >= 10200 && !show.nestLaunched) {
       show.nestLaunched = true;
       rockets.push(new Rocket(W * 0.5, H * 0.3, { type: 'nesting', hue: rand(0, 360) }));
     }
-    // 第二幕：密集连发与三弹齐放
-    if (Math.random() < 0.045) {
-      const volley = Math.random() < 0.18 ? 3 : 1;
+    // 第二幕：适量连发与三弹齐放
+    if (Math.random() < 0.014) {
+      const volley = Math.random() < 0.08 ? 3 : 1;
       for (let i = 0; i < volley; i++) {
         setTimeout(function() {
-          launch(rand(W * 0.12, W * 0.88), rand(H * 0.12, H * 0.5));
+          if (show.running && !document.hidden) {
+            launch(rand(W * 0.12, W * 0.88), rand(H * 0.12, H * 0.5));
+          }
         }, i * 180);
       }
     }
@@ -580,11 +659,12 @@ function director() {
     // 终章：先留白 2.5 秒让余烬散尽，再升起唯一一束祝福烟花
     if (!show.finaleLaunched) {
       show.finaleLaunched = true;
-      launchWish(W * 0.5, H * 0.12, getWishText());
+      launchWish(W * 0.5, horizonY * 0.48, getWishText());
     }
   } else {
     show.finaleLaunched = false;
     show.nestLaunched = false;
+    show.meteorLaunched = false;
   }
 }
 
@@ -644,7 +724,7 @@ function drawWater() {
     const p = particles[i];
     // 微弱粒子和余烬不画水面倒影，减少每帧计算量
     if (p.alpha < 0.3 || p.type === 'ember') continue;
-    reflect(p.x, p.y, p.hue, p.size * 0.8, p.alpha * 0.26);
+    reflect(p.x, p.y, p.hue, p.size * 0.8, Math.max(p.alpha, 0) * 0.26);
   }
   ctx.restore();
 }
@@ -750,7 +830,7 @@ function drawTerrain() {
     ctx.lineWidth = 1.5;
     for (let i = 0; i < terrain.length; i++) {
       const p = terrain[i];
-      if (p.h2 > H * 0.11) {
+      if (p.h2 > H * 0.085) {
         ctx.beginPath();
         ctx.moveTo(p.x1, horizonY - p.h1);
         ctx.lineTo(p.x2, horizonY - p.h2);
@@ -767,7 +847,7 @@ function loop(now) {
   // 高刷屏（120Hz/144Hz）限制在约 60 帧，避免全速绘制导致卡顿
   if (now - lastFrame < 16) return;
   lastFrame = now - ((now - lastFrame) % 16.67);
-  time += 0.05;
+  time += 0.05 * ANIM_SPEED;
 
   // 拖尾效果:半透明底色覆盖
   ctx.globalAlpha = 1;
@@ -791,21 +871,26 @@ function loop(now) {
   }
 
   let i;
+  for (i = meteors.length - 1; i >= 0; i--) {
+    meteors[i].draw();
+    if (meteors[i].update(ANIM_SPEED)) meteors.splice(i, 1);
+  }
+
   for (i = rockets.length - 1; i >= 0; i--) {
     rockets[i].draw();
-    if (rockets[i].update()) {
+    if (rockets[i].update(ANIM_SPEED)) {
       explode(rockets[i].x, rockets[i].y, rockets[i].hue, rockets[i].type, rockets[i].text, rockets[i].gen);
       rockets.splice(i, 1);
     }
   }
   for (i = booms.length - 1; i >= 0; i--) {
     booms[i].draw();
-    if (booms[i].update()) booms.splice(i, 1);
+    if (booms[i].update(ANIM_SPEED)) booms.splice(i, 1);
   }
   drawWillowTrails();
   for (i = particles.length - 1; i >= 0; i--) {
     particles[i].draw();
-    if (particles[i].update()) particles.splice(i, 1);
+    if (particles[i].update(ANIM_SPEED)) particles.splice(i, 1);
   }
 
   drawWater();
@@ -833,7 +918,7 @@ wakeUI();
 for (let i = 0; i < 3; i++) {
   setTimeout(function() { launch(rand(W * 0.2, W * 0.8), rand(H * 0.2, H * 0.45)); }, i * 400);
 }
-setTimeout(function() { launchWish(W * 0.5, H * 0.12, getWishText()); }, 1100);
+setTimeout(function() { launchWish(W * 0.5, horizonY * 0.48, getWishText()); }, 1100);
 loop(performance.now());
 </script>
 </body>
